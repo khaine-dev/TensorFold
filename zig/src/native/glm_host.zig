@@ -64,12 +64,12 @@ fn fit(eng: *const ge.Engine, want: u32, fixed: bool, pool_tokens: ?u32) !u32 {
 /// Marks sit on planned chunk starts that every pass cuts anyway, so a prompt under 4,096 tokens keeps them too.
 const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 1, .planned = true, .min_prompt = 0 };
 
-/// Kept prompt states' room: --prompt-cache-gib, else 16 GiB, inside what the load limit read at load leaves.
+/// Kept prompt states' room: --prompt-cache-gib, else half the remaining room (at least 16 GiB when available).
 fn cacheBudget(eng: *const ge.Engine, gib: ?f64) u64 {
-    const want: u64 = @intFromFloat((gib orelse 16) * (1 << 30));
     const used = eng.w.bytes + eng.arena.bytes + glm.vision.heldBytes(eng.vision) + glm.metal_dflash_load.heldBytes(eng);
-    const limit = eng.limit.bytes;
-    return if (limit > used) @min(want, limit - used) else 0;
+    const room = eng.limit.bytes -| used;
+    if (gib) |g| return @min(@as(u64, @intFromFloat(@max(g, 0) * (1 << 30))), room);
+    return cache_fit.defaultBudget(room);
 }
 
 /// The host's memory counts: `cache_fit.hostMemory` with this engine's configured load limit.
