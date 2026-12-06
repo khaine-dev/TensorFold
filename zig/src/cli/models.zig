@@ -334,15 +334,19 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
 }
 
-/// M5 GPUs have the tensor units some drafters need.
+/// M5 and newer Apple GPUs have the tensor units some drafters need.
 fn m5(chip: []const u8) bool {
-    return contains(chip, "M5");
+    return generation(chip) >= 5;
 }
 
-/// An Apple chip's generation digit (M3 Ultra -> 3); 0 for other chips.
+/// An Apple chip's generation number (M3 Ultra -> 3, M10 Max -> 10); 0 for other chips.
 fn generation(chip: []const u8) u8 {
-    var i: usize = 0;
-    while (i + 1 < chip.len) : (i += 1) if (chip[i] == 'M' and std.ascii.isDigit(chip[i + 1])) return chip[i + 1] - '0';
+    var words = std.mem.tokenizeScalar(u8, chip, ' ');
+    while (words.next()) |word| {
+        if (word.len >= 2 and word[0] == 'M' and std.ascii.isDigit(word[1])) {
+            return std.fmt.parseInt(u8, word[1..], 10) catch 0;
+        }
+    }
     return 0;
 }
 
@@ -439,6 +443,8 @@ test "the fit rule: comfortable, tight, a raised Mac limit, too big, untested, a
     try std.testing.expectEqual(Fit.too_big, fitOf(pick("TensorFold/Qwen3.8-Flash-Next-MLX-6bit-MTP", "MLX 6-bit + MTP"), &small));
     try std.testing.expectEqual(Fit.other_backend, fitOf(pick("Aleph-Alpha/Kolibri-1", "block FP8"), &small));
     try std.testing.expectEqual(Fit.pair, fitOf(pick("TensorFold/GLM-5.3-Flash-MLX-4bit-MTP", "MLX 4-bit + MTP"), &mac("Apple M5 Ultra", 0, 512 * gib)));
+    try std.testing.expectEqual(@as(u8, 10), generation("Apple M10 Ultra"));
+    try std.testing.expect(m5("Apple M6 Max") and !m5("Apple M4 Max"));
 
     const m32 = mac("Apple M5 Max", 32, 32 * gib); // 21.3 GiB for the GPU; the 27B's floor is 20.5 GiB
     try std.testing.expectEqual(Fit.tight, fitOf(pick("TensorFold/Qwen3.8-27B-MLX-4bit", "MLX 4-bit + DFlash2"), &m32));
