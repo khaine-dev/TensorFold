@@ -18,7 +18,7 @@ pub fn hold(e: anytype, io: std.Io, limit: ?u64) !void {
     try mtl.resident.fields.append(e.gpa, &list, &e.s);
     try mtl.resident.fields.append(e.gpa, &list, &e.q);
     for (&e.pass) |*p| try mtl.resident.fields.append(e.gpa, &list, p);
-    try list.append(e.gpa, e.pair.wbuf);
+    if (e.pair) |p| try list.append(e.gpa, p.wbuf);
     var snapshots = e.snaps.valueIterator();
     while (snapshots.next()) |snap| try list.append(e.gpa, snap.*.buf);
     e.resident = mtl.resident.Resident.holdUnder(e.gpa, io, e.device, e.queue, list.items, "glm dsa", limit) catch |err| blk: {

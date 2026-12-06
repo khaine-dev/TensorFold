@@ -93,6 +93,7 @@ pub const prompt_rows = 512;
 pub const Prompt = struct {
     h: mtl.Buffer,
     x: mtl.Buffer,
+    y: mtl.Buffer,
     rot: mtl.Buffer,
     proj: mtl.Buffer,
     q_resid: mtl.Buffer,
@@ -149,6 +150,7 @@ pub const Prompt = struct {
             .{ &q.act, S * loc * 4 },                    .{ &q.arot, S * loc * 4 },                                                      .{ &q.z, S * c.hidden * 4 },
             .{ &q.wts, S * 4 },                          .{ &q.sv, S * 4 },                                                              .{ &q.suh, S * 4 },
             .{ &q.members, @as(usize, tiles) * 64 * 4 }, .{ &q.jobs, (@as(usize, cap) + @as(usize, tiles) * 48) * @sizeOf(ex.job.Job) }, .{ &q.dispatch, 32 },
+            .{ &q.y, P * c.hidden * 4 },
         };
         inline for (sizes) |e| e[0].* = try device.buffer(@max(e[1], 16), mtl.ResourceOptions.shared);
         for (q.idx.slice(u32, P), 0..) |*v, i| v.* = @intCast(i);
