@@ -422,5 +422,5 @@ fn orderU64(a: u64, b: u64) std.math.Order {
 
 /// TF_DSV41_ENGRAM_READERS: the reader threads (default 16; 0: none, reads serial; at most 32).
 pub fn poolThreads() !u32 {
-    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 16);
+    return @min(try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 16), 32);
 }

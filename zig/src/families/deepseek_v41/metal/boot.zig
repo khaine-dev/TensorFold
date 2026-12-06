@@ -218,7 +218,7 @@ pub const Boot = struct {
         const rows_dir = try b.rowsDir(dir, o);
         defer b.a.free(rows_dir);
         // a boot that serves Engram layers proves the tables match the release: the manifest, headers, sampled rows
-        const full = try environment.read(u32, "TF_DSV41_ENGRAM_VERIFY", 0) == 1;
+        const full = try engramVerifyFull(environment.Process.get(.{}, "TF_DSV41_ENGRAM_VERIFY"));
         const em = host.engram_manifest;
         const ck = em.check(b.a, io, dir, rows_dir, full) catch |e| {
             switch (e) {
@@ -270,3 +270,21 @@ pub const Boot = struct {
         b.a.destroy(b);
     }
 };
+
+/// TF_DSV41_ENGRAM_VERIFY as environment.zig validates it: unset/blank/"sample" -> false, "full" -> true.
+pub fn engramVerifyFull(raw: ?[]const u8) error{BadEngramVerify}!bool {
+    const t = std.mem.trim(u8, raw orelse "", " \t\r\n");
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "sample")) return false;
+    if (std.ascii.eqlIgnoreCase(t, "full")) return true;
+    return error.BadEngramVerify;
+}
+
+test "TF_DSV41_ENGRAM_VERIFY accepts sample/full words and rejects invalid values" {
+    try std.testing.expect(!try engramVerifyFull(null));
+    try std.testing.expect(!try engramVerifyFull("  "));
+    try std.testing.expect(!try engramVerifyFull("sample"));
+    try std.testing.expect(try engramVerifyFull("full"));
+    try std.testing.expect(try engramVerifyFull(" FULL \n"));
+    try std.testing.expectError(error.BadEngramVerify, engramVerifyFull("1"));
+    try std.testing.expectError(error.BadEngramVerify, engramVerifyFull("yes"));
+}
