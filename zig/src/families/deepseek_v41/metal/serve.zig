@@ -73,6 +73,7 @@ pub const Metal = struct {
     dp: ?*dspark.Pass = null,
     /// the idle ticker's target: the weights' residency set (the target's buffers joined it), on a queue of its own
     warm: ?mtl.keepalive.Target = null,
+    peak_bytes: u64 = 0,
     ad: pass_.Pass = undefined,
     early: ?*early_.Early = null,
     rp: ?*round_prof.RoundProf = null,
@@ -208,11 +209,12 @@ pub const Metal = struct {
         return calib.run(a, io, dir, k, want, .{ .t = m.t, .ad = if (m.dp != null) &m.ad else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
     }
 
-    /// The device's allocated bytes now (the weights, slots, prompt buffers and kept-state host copies aside).
-    fn memory(ctx: ?*anyopaque, _: bool) ?api.Memory {
+    /// The device's allocated bytes now, with high-water peak tracking across calls.
+    fn memory(ctx: ?*anyopaque, reset_peak: bool) ?api.Memory {
         const m = self(ctx.?);
         const used = m.parts.env.device.allocated();
-        return .{ .active = used, .cache = m.t.cache.held, .peak = used };
+        if (reset_peak or used > m.peak_bytes) m.peak_bytes = used;
+        return .{ .active = used, .cache = m.t.cache.held, .peak = m.peak_bytes };
     }
 
     fn healthy(ctx: *anyopaque) bool {
