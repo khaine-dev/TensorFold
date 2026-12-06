@@ -71,8 +71,10 @@ pub const Metal = struct {
     opt: Options,
     t: *target_.Target,
     dp: ?*dspark.Pass = null,
-    /// the idle ticker's target: the weights' residency set (the target's buffers joined it), on a queue of its own
+    /// the idle ticker's target: weights and DSpark residency sets, on a queue of its own
     warm: ?mtl.keepalive.Target = null,
+    warm_sets: [4]mtl.ResidencySet = undefined,
+    warm_set_count: usize = 0,
     ad: pass_.Pass = undefined,
     early: ?*early_.Early = null,
     rp: ?*round_prof.RoundProf = null,
@@ -108,8 +110,25 @@ pub const Metal = struct {
 
     /// The idle ticker's target: macOS unwires an idle model in 1-2 s and a request then re-wires all of it first.
     fn holdWarm(m: *Metal) !void {
-        const r = m.parts.resident orelse return;
-        var t = r.target();
+        var n: usize = 0;
+        var t: mtl.keepalive.Target = undefined;
+        if (m.parts.resident) |r| {
+            t = r.target();
+            for (t.sets) |s| if (n < m.warm_sets.len) {
+                m.warm_sets[n] = s;
+                n += 1;
+            };
+        } else {
+            if (m.dp == null or m.dp.?.resident == null) return;
+            t = .{ .queue = undefined };
+        }
+        if (m.dp) |dp| if (dp.resident) |ds| if (n < m.warm_sets.len) {
+            m.warm_sets[n] = ds;
+            n += 1;
+        };
+        if (n == 0) return;
+        m.warm_set_count = n;
+        t.sets = m.warm_sets[0..n];
         // a plain queue of its own: the ticker's thread never commits on the family's queue mid-round
         t.queue = try m.parts.env.device.queue();
         m.warm = t;
