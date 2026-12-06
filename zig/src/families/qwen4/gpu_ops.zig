@@ -53,12 +53,14 @@ pub fn Ops(comptime G: type) type {
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
             try o.at(.embed);
             const h = try o.take(tokens.len, hidden * streams);
-            const row = try o.host.alloc(u16, hidden);
-            defer o.host.free(row);
+            const staged = try o.host.alloc(u16, tokens.len * streams * hidden);
+            defer o.host.free(staged);
             for (tokens, 0..) |token, r| {
-                try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
-                for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
+                const dst = staged[r * streams * hidden ..][0..hidden];
+                try o.model.weights.lookup(o.model.embedding, token, dst, o.problem);
+                for (1..streams) |s| @memcpy(staged[(r * streams + s) * hidden ..][0..hidden], dst);
             }
+            try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(staged));
             try o.note(null, "", "embed", h);
             o.hidden = h;
             o.layer_mark = o.scratch.used;
