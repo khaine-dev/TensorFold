@@ -17,6 +17,7 @@ test {
     _ = weights;
     _ = kernels;
     _ = moe;
+    _ = model;
     _ = @import("../../core/pair.zig");
 }
 

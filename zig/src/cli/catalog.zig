@@ -28,8 +28,10 @@ pub const Entry = struct {
     resident: ?u64 = null,
     metal: bool = false,
     cuda: bool = false,
-    /// Machines its recipe needs; GLM-5.3-Flash is served by a pair.
+    /// Machines its recipe needs; GLM-5.3-Flash needs a pair on 256 GiB Macs, or one 384+ GiB Mac.
     machines: u8 = 1,
+    /// Minimum unified RAM (bytes) for a single-Mac fit when `machines > 1` (null: always needs a pair).
+    single_mac_min_memory: ?u64 = null,
     /// `drafts`: M1-M4 serve it without its drafter (M5 tensor units); `only`: M1-M4 untested.
     m5: enum { any, drafts, only } = .any,
     speeds: []const Speed = &.{},
@@ -83,7 +85,7 @@ pub const entries = [_]Entry{
         .{ .backend = m, .chip = "M3 Ultra", .tok_s = 137.3, .src = "CHANGELOG 1.2.7" },
         .{ .backend = c, .chip = "GB10", .tok_s = 65.8, .src = "docs/receipts/flashnext-lanes" },
     }, .quality = .{ .passed = 209, .items = 228, .receipt = "docs/receipts/quality-suite/TensorFold--Qwen3.8-Flash-Next-MLX-4bit-MTP.m5-ultra.json" } },
-    .{ .title = "GLM-5.3-Flash", .format = "MLX 4-bit + MTP", .repo = "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP", .download = 181_709_451_790, .metal = true, .machines = 2, .recipe = "docs/recipes/glm-5.3-flash.md" },
+    .{ .title = "GLM-5.3-Flash", .format = "MLX 4-bit + MTP", .repo = "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP", .download = 181_709_451_790, .metal = true, .machines = 2, .single_mac_min_memory = 384 * (1 << 30), .recipe = "docs/recipes/glm-5.3-flash.md" },
     .{ .title = "GLM-5.3-Flash", .format = "NVFP4", .repo = "nvidia/GLM-5.3-Flash-NVFP4", .revision = "423acf37583782c51c142d145aef733d72943d93", .download = 204_439_103_396, .cuda = true, .machines = 2, .recipe = "docs/recipes/glm-5.3-flash-cuda.md" },
     .{ .title = "GLM-5.3-Flash", .format = "FP4-Local", .repo = "nvidia/GLM-5.3-Flash-FP4-Local", .revision = "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", .download = 177_463_841_024, .cuda = true, .machines = 2, .recipe = "docs/recipes/glm-5.3-flash-cuda.md" },
     .{ .title = "LFM2.5-24B-A2B", .format = "MLX 4-bit", .repo = "LiquidAI/LFM2.5-24B-A2B-MLX-4bit", .revision = "667408d494bde191c2cb9dd4f4549827816b9275", .download = 13_567_294_335, .metal = true, .cuda = true, .recipe = "docs/recipes/lfm2.5-24b-a2b.md", .speeds = &.{

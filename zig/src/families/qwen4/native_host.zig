@@ -19,6 +19,11 @@ pub fn refusal(o: anytype) ?[]const u8 {
     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g >= 0x1p34) return "Qwen4: --prompt-cache-gib must be a finite nonnegative budget";
     return null;
 }
+/// Default prompt-cache budget when --prompt-cache-gib is unset: 10% of free room, up to 64 GiB on 512 GiB Macs.
+pub fn defaultCacheBudget(room: u64) u64 {
+    return @min(@as(u64, 64) << 30, room / 10);
+}
+
 pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
     const E = P.Engine;
     const D = P.Drawer;
@@ -93,7 +98,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.p = try P.open(a, io, o);
             const platform = h.p.?;
             const room = try platform.room(a, io);
-            const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
+            const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else defaultCacheBudget(room);
             if (cache > room) return error.Qwen4PathDoesNotFit;
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
@@ -130,8 +135,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.core_ready = true;
             var state = e.slots[0].state;
             state.pos = 1;
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .decode_share = o.decode_share, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
+            if (comptime @hasDecl(P, "memorySource")) h.host.memory = platform.memorySource();
+            if (comptime @hasDecl(P, "keepaliveTarget")) h.host.keepalive_target = platform.keepaliveTarget();
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
             try h.host.start();

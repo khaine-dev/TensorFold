@@ -13,8 +13,16 @@ pub const backends: []const []const u8 = &.{"metal"};
 pub const metal4 = true;
 pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{"fp8"}, .raw_text = false }};
 
-pub fn chip(_: Allocator) ?[]const u8 {
-    return null;
+pub fn chip(a: Allocator) ?[]const u8 {
+    const mc = @import("sys").machine.detect();
+    const name = mc.chip();
+    var words = std.mem.tokenizeScalar(u8, name, ' ');
+    if (!std.ascii.eqlIgnoreCase(words.next() orelse return null, "apple")) return null;
+    const word = words.next() orelse return null;
+    if (word.len < 2 or std.ascii.toLower(word[0]) != 'm') return null;
+    const gen = std.fmt.parseInt(u32, word[1..], 10) catch return null;
+    if (gen == 0) return null;
+    return std.fmt.allocPrint(a, "apple-m{d}", .{gen}) catch null;
 }
 
 /// The engine for `o.dir`, or null with `problem` set (the native_engines contract).
@@ -39,7 +47,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .slots = @max(1, @min(o.lanes, 16)),
         .context = if (o.context) |c| @intCast(@max(c, 1)) else null,
         .drafts = o.drafts,
-        .cache_bytes = if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else 4 << 30,
+        .cache_bytes = if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else null,
         .vision = o.vision != null,
         .image_tokens = if (o.vision) |v| v.image_tokens else 4096,
         .max_images = if (o.vision) |v| v.max_images else 4,

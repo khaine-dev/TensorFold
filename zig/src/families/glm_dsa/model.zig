@@ -36,7 +36,7 @@ pub const Model = struct {
     layers: []ly.Layer,
     mtp: ?ly.Layer,
     vocab: Vocab,
-    pair: *pr.Pair,
+    pair: ?*pr.Pair,
     /// This Mac's logits for a window, and the MTP head's buffers.
     logits: mtl.Buffer,
     head: Head,
@@ -46,10 +46,12 @@ pub const Model = struct {
     device: mtl.Device,
 
     /// This rank's share of `dir`'s first `layers` layers (and the MTP layer), refused before passing `limit` bytes.
-    pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: cfg.Config, layers: u32, mtp: bool, context: u32, slots: u32, pair: *pr.Pair, limit: u64) !Model {
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: cfg.Config, layers: u32, mtp: bool, context: u32, slots: u32, pair: ?*pr.Pair, limit: u64) !Model {
         if (layers == 0 or layers > c.layers) return error.BadGlmLayers;
         var m: Model = .{ .gpa = gpa, .c = c, .K = try ly.Kernels.load(gpa, device, &c), .layers = try gpa.alloc(ly.Layer, layers), .mtp = null, .vocab = undefined, .pair = pair, .logits = undefined, .head = undefined, .limit = limit, .device = device };
-        var manifest = try ex.manifest.Manifest.load(gpa, io, try std.fmt.allocPrint(gpa, "{s}/manifests/exlr8-manifest-home.json", .{dir}));
+        const mpath = try manifestPath(gpa, io, dir);
+        defer gpa.free(mpath);
+        var manifest = try ex.manifest.Manifest.load(gpa, io, mpath);
         defer manifest.deinit();
         for (m.layers, 0..) |*l, n| l.* = try m.loadLayer(io, device, dir, &manifest, @intCast(n), context, slots);
         if (mtp and c.mtp > 0) m.mtp = try m.loadLayer(io, device, dir, &manifest, c.layers, context, slots);
@@ -98,22 +100,32 @@ pub const Model = struct {
         return .{ .width = m.c.hidden, .x_stride = x_stride, .y_stride = y_stride, .eps = m.c.eps };
     }
 
-    /// One decoder layer: attention, the exchange, the MLP or the experts, the exchange into `next`'s norm.
+    /// One decoder layer: attention, residual add+RMSNorm (via pair or local), MLP/experts, then next norm.
     fn layer(m: *Model, L: *const ly.Layer, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, next: Ref) !void {
-        const p = m.pair;
-        const hid = m.c.hidden;
-        try ly.attention(&m.K, L, s, e, &m.c, rows, last_pos, null, .{ .buf = s.x }, p.part());
+        const part: Ref = if (m.pair) |p| p.part() else .{ .buf = s.y };
+        try ly.attention(&m.K, L, s, e, &m.c, rows, last_pos, null, .{ .buf = s.x }, part);
         e.barrier();
-        p.addRms(e, .{ .buf = s.h }, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows, hid, m.c.eps);
+        m.addResidualRms(e, .{ .buf = s.h }, part, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows);
         e.barrier();
-        const o = p.part();
+        const o: Ref = if (m.pair) |p| p.part() else .{ .buf = s.y };
         if (L.w.mlp == .moe) {
             try ly.route(&m.K, L, s, e, &m.c, rows, .{ .buf = s.x }, null, null);
             try ly.expertsGpu(&m.K, L, s, e, &m.c, rows, o);
         } else try ly.denseMlp(&m.K, L, s, e, &m.c, rows, .{ .buf = s.x }, o);
         e.barrier();
-        p.addRms(e, .{ .buf = s.h }, next, .{ .buf = s.x }, rows, hid, m.c.eps);
+        m.addResidualRms(e, .{ .buf = s.h }, o, next, .{ .buf = s.x }, rows);
         e.barrier();
+    }
+
+    pub fn addResidualRms(m: *const Model, e: mtl.ComputeEncoder, h: Ref, part: Ref, w: Ref, y: Ref, rows: u32) void {
+        const hid = m.c.hidden;
+        if (m.pair) |p| {
+            p.addRms(e, h, w, y, rows, hid, m.c.eps);
+        } else {
+            var a = m.glue(hid, hid);
+            a.parts = 1;
+            kn.addRms(&m.K.k, e, h, part, w, a, y, rows);
+        }
     }
 
     /// The window's rows through every backbone layer: s.h the last hidden state, s.x it after the final norm.
@@ -131,13 +143,15 @@ pub const Model = struct {
         }
     }
 
-    /// Each row's next token over the whole vocabulary from normed rows `x` (1-16; the two Macs' halves) into `picks`.
+    /// Each row's next token over the whole vocabulary from normed rows `x` (1-16) into `picks`.
     pub fn pick(m: *Model, e: mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
         const v = &m.vocab;
         const n = v.part[1] - v.part[0];
-        try dg.encodeProject(&m.K.dg, e, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
+        try dg.encodeProject(&m.K.dg, e, x, v.k.denseFor(v.groups[0], rows), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
         e.barrier();
-        m.pair.argmax(e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
+        if (m.pair) |p| {
+            p.argmax(e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
+        } else kn.argmax(&m.K.k, e, .{ .buf = m.logits }, n, v.part[0], n, rows, picks);
         e.barrier();
     }
 
@@ -169,3 +183,27 @@ pub const Model = struct {
         m.K.deinit();
     }
 };
+
+/// Manifest path for `profile` (empty falls back to the default `home` profile).
+pub fn manifestPathForProfile(a: std.mem.Allocator, dir: []const u8, profile: ?[]const u8) ![]u8 {
+    const name = if (profile) |p| (if (p.len > 0) p else "home") else "home";
+    return std.fmt.allocPrint(a, "{s}/manifests/exlr8-manifest-{s}.json", .{ dir, name });
+}
+
+/// Resolve the EXLR8 manifest from exlr8-node.json's profile when present, else exlr8-manifest-home.json.
+fn manifestPath(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const rec = ex.node.Record.read(io, arena.allocator(), dir) catch null;
+    return manifestPathForProfile(a, dir, if (rec) |r| r.profile else null);
+}
+
+test "manifestPathForProfile uses exlr8-node profile and falls back to home" {
+    const a = std.testing.allocator;
+    const p1 = try manifestPathForProfile(a, "/m", "studio512");
+    defer a.free(p1);
+    try std.testing.expectEqualStrings("/m/manifests/exlr8-manifest-studio512.json", p1);
+    const p2 = try manifestPathForProfile(a, "/m", null);
+    defer a.free(p2);
+    try std.testing.expectEqualStrings("/m/manifests/exlr8-manifest-home.json", p2);
+}

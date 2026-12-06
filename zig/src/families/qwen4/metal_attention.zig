@@ -16,6 +16,19 @@ pub fn sizes(g: qsa.Geometry, p: qsa.Call) !Sizes {
         z.bytes[12], z.bytes[13],                                                         z.bytes[14], try std.math.mul(usize, part, 256 * 4), try std.math.mul(usize, part, 2 * 4), z.bytes[20],
     } };
 }
+/// Threadgroup count in X for qwen4_idx_scores, or 0 when all rows are dense and need no selection pass.
+pub fn indexScoreGridWidth(complete: []const i32, sparse: []const i32, score_stride: usize) usize {
+    var max_complete: usize = 0;
+    var any_sparse = false;
+    for (complete, sparse) |c, sp| {
+        if (sp == 0) continue;
+        any_sparse = true;
+        if (c > 0) max_complete = @max(max_complete, @min(@as(usize, @intCast(c)), score_stride));
+    }
+    if (!any_sparse or max_complete == 0) return 0;
+    return (max_complete + 7) / 8;
+}
+
 pub fn Kernels(comptime metal: type) type {
     return struct {
         const Self = @This();
@@ -97,21 +110,24 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(1, plan.pool_count, 1), metal.Size.of(128, 1, 1));
                 e.barrier();
             }
-            const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
-            e.setPipeline(k.pipes[2]);
-            bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
-            ints(e, &.{@intCast(p.rows)}, 1);
-            ints(e, &.{@intCast(z.score_stride)}, 3);
-            ints(e, plan.complete[0..p.rows], 4);
-            e.dispatchGroups(metal.Size.of((z.score_stride + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
-            e.barrier();
-            e.setPipeline(k.pipes[3]);
-            bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
-            ints(e, &shape, 1);
-            ints(e, plan.complete[0..p.rows], 2);
-            ints(e, plan.ends[0..p.rows], 3);
-            e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
-            e.barrier();
+            const score_groups = indexScoreGridWidth(plan.complete[0..p.rows], plan.sparse[0..p.rows], z.score_stride);
+            if (score_groups > 0) {
+                const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
+                e.setPipeline(k.pipes[2]);
+                bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
+                ints(e, &.{@intCast(p.rows)}, 1);
+                ints(e, &.{@intCast(z.score_stride)}, 3);
+                ints(e, plan.complete[0..p.rows], 4);
+                e.dispatchGroups(metal.Size.of(score_groups, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
+                e.barrier();
+                e.setPipeline(k.pipes[3]);
+                bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
+                ints(e, &shape, 1);
+                ints(e, plan.complete[0..p.rows], 2);
+                ints(e, plan.ends[0..p.rows], 3);
+                e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
+                e.barrier();
+            }
             e.setPipeline(k.pipes[4]);
             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);
@@ -128,4 +144,11 @@ pub fn Kernels(comptime metal: type) type {
             e.barrier();
         }
     };
+}
+
+test "indexScoreGridWidth skips dense batches and bounds sparse batches by max complete blocks" {
+    try std.testing.expectEqual(@as(usize, 0), indexScoreGridWidth(&.{ 10, 512 }, &.{ 0, 0 }, 65536));
+    try std.testing.expectEqual(@as(usize, 65), indexScoreGridWidth(&.{ 512, 513 }, &.{ 0, 1 }, 65536));
+    try std.testing.expectEqual(@as(usize, 128), indexScoreGridWidth(&.{ 600, 1024 }, &.{ 1, 1 }, 65536));
+    try std.testing.expectEqual(@as(usize, 16), indexScoreGridWidth(&.{200}, &.{1}, 128));
 }

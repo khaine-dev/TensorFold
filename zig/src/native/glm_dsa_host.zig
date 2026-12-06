@@ -45,8 +45,8 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 /// Any chunk end may be a mark: every prompt row's arithmetic is the same whatever window it runs in.
 const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = false, .min_prompt = 0, .chunk = g.gpu.prompt_rows };
 
-/// GLM-5.3 on the pair named by `speed_up` (rank 0 or 1's settings), `window` tokens a stream, `streams` streams.
-pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: []const u8, streams: u32, limit: u64, cache_gib: ?f64, decode_share: ?f64) !*Host {
+/// GLM-5.3 on one Mac (`speed_up == null`) or a pair (`speed_up` names rank 0/1's link settings).
+pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: ?[]const u8, streams: u32, limit: u64, cache_gib: ?f64, decode_share: ?f64) !*Host {
     const e = try g.engine.Engine.load(gpa, io, dir, speed_up, null, true, window + g.engine.max_depth + 2 * g.gpu.max_rows, streams, limit);
     errdefer e.deinit();
     const h = try gpa.create(Host);
@@ -64,13 +64,15 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .benchmark_ranks = 2, .benchmark_group = e.pair.benchmark_group, .name = "glm-dsa-zig", .lanes = streams, .context_window = window, .prefill_step = g.gpu.prompt_rows, .decode_share = decode_share, .greedy_only = true });
-    h.host.health = e.pair.healthSource(api.HealthSource);
+    const paired = e.pair != null;
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .benchmark_ranks = if (paired) 2 else 1, .benchmark_group = if (e.pair) |p| p.benchmark_group else null, .name = "glm-dsa-zig", .lanes = streams, .context_window = window, .prefill_step = g.gpu.prompt_rows, .decode_share = decode_share, .greedy_only = true });
+    if (e.pair) |p| h.host.health = p.healthSource(api.HealthSource);
     h.host.memory = .{ .ctx = h, .read = readMemory };
     h.host.explain = .{ .text = words };
     h.cache = null;
     const used = e.device.allocated();
-    const budget: u64 = @min(@as(u64, @intFromFloat((cache_gib orelse 8) * (1 << 30))), limit -| used);
+    const room = limit -| used;
+    const budget: u64 = if (cache_gib) |gib| @min(@as(u64, @intFromFloat(@max(gib, 0) * (1 << 30))), room) else cache_fit.defaultBudget(room);
     if (e.rank() == 0 and budget > 0) {
         const B = g.backend.Backend;
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = &h.back, .vtable = &.{ .bytes = B.snapBytes, .save = B.snapSave, .restore = B.snapRestore, .drop = B.snapDrop } }, cache_rules, budget);
@@ -83,17 +85,20 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
     try h.host.start();
     errdefer h.host.stop();
     if (e.rank() == 1) h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, follow, .{h});
-    std.log.info("GLM-5.3 (EXLR8) loaded in {d:.1} s, {d:.1} GB on this Mac, pair rank {d}, context {d} tokens, {d} streams", .{ e.load_seconds, @as(f64, @floatFromInt(e.m.bytes)) / 1e9, e.rank(), window, streams });
+    if (paired) {
+        std.log.info("GLM-5.3 (EXLR8) loaded in {d:.1} s, {d:.1} GB on this Mac, pair rank {d}, context {d} tokens, {d} streams", .{ e.load_seconds, @as(f64, @floatFromInt(e.m.bytes)) / 1e9, e.rank(), window, streams });
+    } else std.log.info("GLM-5.3 (EXLR8) loaded in {d:.1} s, {d:.1} GB on one Mac, context {d} tokens, {d} streams", .{ e.load_seconds, @as(f64, @floatFromInt(e.m.bytes)) / 1e9, window, streams });
     if (h.back.timed) for (h.back.costs) |c| std.log.info("glm_dsa: a window of {d} rows {d:.1} ms", .{ c.width, c.ms });
     return h;
 }
 
 fn follow(h: *Host) void {
+    const pair = h.e.pair orelse return;
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    defer h.e.pair.follower_done.store(true, .release);
+    defer pair.follower_done.store(true, .release);
     g.follow.follow(h.e) catch |err| {
-        h.e.pair.quarantine(err);
+        pair.quarantine(err);
         std.log.err("glm_dsa rank 1: following rank 0 ended: {s}", .{@errorName(err)});
     };
 }
@@ -103,7 +108,7 @@ pub fn close(ctx: *anyopaque) void {
     h.host.stop();
     if (h.cache) |*store| store.deinit();
     if (h.follower) |th| {
-        h.e.pair.stopFollowing();
+        if (h.e.pair) |p| p.stopFollowing();
         th.join();
     }
     h.core.deinit();

@@ -303,7 +303,7 @@ const Table = struct {
 };
 
 /// Queues whose buffers Buffer.deinit must hand back.
-var registry: [8]std.atomic.Value(?*State) = @splat(.init(null));
+var registry: [64]std.atomic.Value(?*State) = @splat(.init(null));
 var registered: std.atomic.Value(u32) = .init(0);
 /// Set when the first Metal 4 queue opens (never cleared): until then a buffer's release skips the registry.
 var any_queue: bool = false;

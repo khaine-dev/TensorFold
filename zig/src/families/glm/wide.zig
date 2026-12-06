@@ -484,15 +484,18 @@ pub fn denseMm(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io, sums: 
     }
 }
 
-/// Existing tensor gathers keep their dispatch; other supported formats gather with the sorted row arithmetic.
-pub const Routed = enum { mm4, mm2, gather, rows };
+/// Uniform g64 experts on tensor-unit gathers (2/4/5/6/8-bit); other supported formats use sorted gather/rows.
+pub const Routed = enum { mm4, mm2, mm5, mm6, mm8, gather, rows };
 
 pub fn routed(gate: Affine, up: Affine, down: Affine) Routed {
     if (native(gate) and native(up) and native(down)) return .mm4;
-    const two = for ([_]Affine{ gate, up, down }) |q| {
-        if (q.more != 0 or q.bits != 2 or q.group != 64) break false;
+    const b = gate.bits;
+    const uniform = for ([_]Affine{ gate, up, down }) |q| {
+        if (q.more != 0 or q.bits != b or q.group != 64 or q.n % 64 != 0 or q.k % 64 != 0) break false;
     } else true;
-    if (two) return .mm2;
+    if (uniform) {
+        if (b == 2) return .mm2 else if (b == 5) return .mm5 else if (b == 6) return .mm6 else if (b == 8) return .mm8;
+    }
     for ([_]Affine{ gate, up, down }) |q| if (!gather.supported(q)) return .rows;
     return .gather;
 }
@@ -542,20 +545,21 @@ test "glm_rows's SwiGLU compiles glm_glue's sigmoid_fast and bfloat overloads, n
     try std.testing.expect(std.mem.indexOf(u8, sources.glm_rows, "sigmoid_fast(gt)") != null);
 }
 
-test "prompt chunks retain the existing uniform tensor gathers and gather other supported formats" {
-    const r: Ref = .{ .buf = undefined };
-    const q: Affine = .{ .w = r, .s = r, .b = r, .n = 64, .k = 128, .bits = 2, .group = 64 };
-    var four = q;
-    four.bits = 4;
-    try std.testing.expectEqual(Routed.mm4, routed(four, four, four));
+test "prompt chunks use uniform g64 tensor gathers (2/4/5/6/8-bit) and gather other formats" {
+    const mk = struct {
+        fn of(bits: u8, group: u16) Affine {
+            return .{ .w = .{ .buf = undefined }, .s = .{ .buf = undefined }, .b = .{ .buf = undefined }, .n = 64, .k = 128, .bits = bits, .group = group };
+        }
+    }.of;
+    const q = mk(2, 64);
+    try std.testing.expectEqual(Routed.mm4, routed(mk(4, 64), mk(4, 64), mk(4, 64)));
     try std.testing.expectEqual(Routed.mm2, routed(q, q, q));
-    var three = q;
-    three.bits = 3;
-    var g32 = q;
-    g32.group = 32;
-    try std.testing.expectEqual(Routed.gather, routed(q, q, three));
-    try std.testing.expectEqual(Routed.gather, routed(q, q, four));
-    try std.testing.expectEqual(Routed.gather, routed(g32, g32, g32));
+    try std.testing.expectEqual(Routed.mm5, routed(mk(5, 64), mk(5, 64), mk(5, 64)));
+    try std.testing.expectEqual(Routed.mm6, routed(mk(6, 64), mk(6, 64), mk(6, 64)));
+    try std.testing.expectEqual(Routed.mm8, routed(mk(8, 64), mk(8, 64), mk(8, 64)));
+    try std.testing.expectEqual(Routed.gather, routed(q, q, mk(3, 64)));
+    try std.testing.expectEqual(Routed.gather, routed(q, q, mk(4, 64)));
+    try std.testing.expectEqual(Routed.gather, routed(mk(2, 32), mk(2, 32), mk(2, 32)));
 }
 
 test "f_b and g_b of one width (g64) take glm_rows's dots inside kda_rows, two widths the products made apart" {
@@ -590,10 +594,6 @@ pub fn kdaFgSource(gpa: std.mem.Allocator, kda: []const u8) ![]u8 {
     const a = std.mem.indexOf(u8, kda, fg_cut[0]) orelse return error.KernelCompile;
     const z = a + (std.mem.indexOf(u8, kda[a..], fg_cut[1]) orelse return error.KernelCompile);
     const own = z + (std.mem.lastIndexOf(u8, kda[z..], "\ntemplate [[host_name(") orelse return error.KernelCompile);
-    const fg_src = try std.mem.concat(
-        gpa,
-        u8,
-        &.{ rp_sums, kda[0..a], fg_block, kda[z..own], fg_instances },
-    ); // not its own
+    const fg_src = try std.mem.concat(gpa, u8, &.{ rp_sums, kda[0..a], fg_block, kda[z..own], fg_instances });
     return fg_src;
 }

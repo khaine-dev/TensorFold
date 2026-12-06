@@ -91,6 +91,7 @@ pub const Pipelines = struct {
     add_rms: mtl.Pipeline,
     silu_mul: mtl.Pipeline,
     gather: mtl.Pipeline,
+    argmax: mtl.Pipeline,
     select: mtl.Pipeline,
     moe_jobs: mtl.Pipeline,
     moe_jobs_prompt: mtl.Pipeline,
@@ -127,17 +128,18 @@ pub const Pipelines = struct {
         p.add_rms = try mtl.Pipeline.init(device, glue, "glm_add_rms", false);
         p.silu_mul = try mtl.Pipeline.init(device, glue, "glm_silu_mul", false);
         p.gather = try mtl.Pipeline.init(device, glue, "glm_gather", false);
+        p.argmax = try mtl.Pipeline.init(device, glue, "glm_argmax", false);
         p.select = try mtl.Pipeline.init(device, rl, route.names[1], false);
         p.moe_jobs = try mtl.Pipeline.init(device, jl, "glm_moe_jobs", false);
         p.moe_jobs_prompt = try mtl.Pipeline.init(device, jl, "glm_moe_jobs_prompt", false);
-        if (p.topk.maxThreads() < 1024 or p.moe_jobs_prompt.maxThreads() < 1024) return error.UnsupportedGlmPipeline;
+        if (p.topk.maxThreads() < 1024 or p.argmax.maxThreads() < 1024 or p.moe_jobs_prompt.maxThreads() < 1024) return error.UnsupportedGlmPipeline;
         return p;
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.prep.deinit();
         for (p.absorb) |q| q.deinit();
-        inline for (.{ p.attend, p.merge, p.index_key, p.index_scores, p.index_scores_block, p.topk, p.embed, p.add_rms, p.silu_mul, p.gather, p.select, p.moe_jobs, p.moe_jobs_prompt }) |q| q.deinit();
+        inline for (.{ p.attend, p.merge, p.index_key, p.index_scores, p.index_scores_block, p.topk, p.embed, p.add_rms, p.silu_mul, p.gather, p.argmax, p.select, p.moe_jobs, p.moe_jobs_prompt }) |q| q.deinit();
     }
 };
 
@@ -206,6 +208,14 @@ pub fn indexScoresRows(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, proj:
     e.dispatchGroups(.{ .width = last_pos / 256 + 1, .height = a.rows }, .{ .width = 256 });
 }
 
+/// Keys scored per threadgroup by glm_index_scores_block (BLOCK = 2, THREADS = 128 in index.metal).
+pub const index_block_keys: u32 = 256;
+
+/// Threadgroup count needed to score every key 0..=last_pos in glm_index_scores_block.
+pub fn indexScoreBlockGroups(last_pos: u32) u32 {
+    return last_pos / index_block_keys + 1;
+}
+
 /// The blocked scan's scores: the query read once for a block of keys, not once a key.
 pub fn indexScoresBlock(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, proj: Ref, cache: Ref, rows: Ref, a: IndexArgs, score: Ref, inv: Ref, last_pos: u32) void {
     e.setPipeline(p.index_scores_block);
@@ -213,7 +223,7 @@ pub fn indexScoresBlock(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, proj
     e.setValue(a, 4);
     bind(e, 5, score);
     bind(e, 6, inv);
-    e.dispatchGroups(.{ .width = last_pos / 512 + 1, .height = a.rows }, .{ .width = 128 });
+    e.dispatchGroups(.{ .width = indexScoreBlockGroups(last_pos), .height = a.rows }, .{ .width = 128 });
 }
 
 /// The rows' top-k lists from the scores.
@@ -271,6 +281,15 @@ pub fn gather(p: *const Pipelines, e: mtl.ComputeEncoder, src: Ref, idx: Ref, wi
     e.dispatchGroups(.{ .width = rows }, .{ .width = 256 });
 }
 
+/// Single-Mac argmax over `n` logits per row from base id `lo` (lower id wins on a tie).
+pub fn argmax(p: *const Pipelines, e: mtl.ComputeEncoder, logits: Ref, stride: u32, lo: u32, n: u32, rows: u32, picks: Ref) void {
+    e.setPipeline(p.argmax);
+    bind(e, 0, logits);
+    e.setValue([4]u32{ stride, lo, n, 0 }, 1);
+    bind(e, 2, picks);
+    e.dispatchGroups(.{ .width = rows }, .{ .width = 1024 });
+}
+
 /// The window's expert jobs, member lists, per-slot tables and the two projections' threadgroup counts, from the route.
 pub fn moeJobs(p: *const Pipelines, e: mtl.ComputeEncoder, route_out: [9]mtl.Buffer, desc: Ref, a: JobsArgs, jobs: Ref, members: Ref, wts: Ref, sv: Ref, suh: Ref, dispatch: Ref) void {
     e.setPipeline(p.moe_jobs);
@@ -296,3 +315,11 @@ pub fn moeJobsPrompt(p: *const Pipelines, e: mtl.ComputeEncoder, pick: Ref, wts:
 
 pub const route_select = route.select;
 pub const RouteOutputs = route.Outputs;
+
+test "indexScoreBlockGroups covers every key position up to last_pos with 256 keys per threadgroup" {
+    for ([_]u32{ 0, 1, 255, 256, 2047, 2048, 2049, 4096, 65535, 262143 }) |last_pos| {
+        const groups = indexScoreBlockGroups(last_pos);
+        try std.testing.expect(groups * index_block_keys > last_pos);
+        try std.testing.expect((groups - 1) * index_block_keys <= last_pos);
+    }
+}

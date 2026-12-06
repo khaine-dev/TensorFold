@@ -12,21 +12,20 @@ fn at(b: mtl.Buffer, row: u32, width: u32) Ref {
     return .{ .buf = b, .off = @as(usize, row) * width * 4 };
 }
 
-/// One decoder layer for the window's rows (consecutive positions from pos0): the exchanges cover them all.
+/// One decoder layer for the window's rows (consecutive positions from pos0): pair exchange or single-Mac local add.
 fn layer(m: *Model, L: *const ly.Layer, s: *const gpu.Scratch, q: *const gpu.Prompt, e: mtl.ComputeEncoder, rows: u32, pos0: u32, table: mtl.Buffer, next: Ref) !void {
-    const p = m.pair;
-    const hid = m.c.hidden;
-    try lp.attention(&m.K, L, s, q, e, &m.c, rows, pos0, table, .{ .buf = q.x }, p.part());
+    const part: Ref = if (m.pair) |p| p.part() else .{ .buf = q.y };
+    try lp.attention(&m.K, L, s, q, e, &m.c, rows, pos0, table, .{ .buf = q.x }, part);
     e.barrier();
-    p.addRms(e, .{ .buf = q.h }, L.k.at(L.w.post_norm), .{ .buf = q.x }, rows, hid, m.c.eps);
+    m.addResidualRms(e, .{ .buf = q.h }, part, L.k.at(L.w.post_norm), .{ .buf = q.x }, rows);
     e.barrier();
-    const o = p.part();
+    const o: Ref = if (m.pair) |p| p.part() else .{ .buf = q.y };
     if (L.w.mlp == .moe) {
         try lp.route(&m.K, L, s, q, e, &m.c, rows, .{ .buf = q.x });
         try lp.experts(&m.K, L, q, e, &m.c, rows, .{ .buf = q.x }, o);
     } else try lp.denseMlp(&m.K, L, q, e, &m.c, rows, .{ .buf = q.x }, o);
     e.barrier();
-    p.addRms(e, .{ .buf = q.h }, next, .{ .buf = q.x }, rows, hid, m.c.eps);
+    m.addResidualRms(e, .{ .buf = q.h }, o, next, .{ .buf = q.x }, rows);
     e.barrier();
 }
 

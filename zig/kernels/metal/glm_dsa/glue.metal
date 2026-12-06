@@ -72,3 +72,35 @@ kernel void glm_gather(const device uint* src [[buffer(0)]], const device uint* 
   const device uint* s = src + ulong(idx[r]) * a.y;
   for (uint i = t; i < a.x; i += 256) dst[ulong(r) * a.z + i] = s[i];
 }
+
+// Row r's argmax over dims.z logits from base id dims.y (row stride dims.x): lower id wins on a tie.
+kernel void glm_argmax(const device float* logits [[buffer(0)]], constant uint4& dims [[buffer(1)]],
+                       device uint* picks [[buffer(2)]], uint r [[threadgroup_position_in_grid]],
+                       uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  const device float* x = logits + ulong(r) * dims.x;
+  float best = -INFINITY;
+  uint at = 0xFFFFFFFFu;
+  for (uint i = t; i < dims.z; i += 1024) {
+    const float v = x[i];
+    if (v > best) best = v, at = dims.y + i;
+  }
+  for (ushort o = 16; o > 0; o >>= 1) {
+    const float ob = simd_shuffle_xor(best, o);
+    const uint oa = simd_shuffle_xor(at, o);
+    if (ob > best || (ob == best && oa < at)) best = ob, at = oa;
+  }
+  threadgroup float vb[32];
+  threadgroup uint va[32];
+  if (lane == 0) vb[sg] = best, va[sg] = at;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0) return;
+  best = vb[lane];
+  at = va[lane];
+  for (ushort o = 16; o > 0; o >>= 1) {
+    const float ob = simd_shuffle_xor(best, o);
+    const uint oa = simd_shuffle_xor(at, o);
+    if (ob > best || (ob == best && oa < at)) best = ob, at = oa;
+  }
+  if (lane == 0) picks[r] = at;
+}
