@@ -4,6 +4,7 @@ const M = @import("metal");
 const Api = @import("engine_api");
 const L = @import("tensorfold").lanes;
 const F = @import("qwen4").family;
+const cache_fit = @import("cache_fit.zig");
 const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const P = struct {
@@ -13,6 +14,8 @@ const P = struct {
     a: std.mem.Allocator,
     commands: M.CommandSession,
     storage: B,
+    limit: u64 = 0,
+    warm: M.keepalive.Target = undefined,
     pub fn open(a: std.mem.Allocator, _: std.Io, o: Api.Open) !*Self {
         if (o.device != null and o.device.? != 0) return error.Qwen4Device;
         const p = try a.create(Self);
@@ -20,10 +23,23 @@ const P = struct {
         p.a = a;
         const device = try M.Device.init();
         errdefer device.deinit();
-        const queue = try device.queue();
+        const use_m4 = @import("sys").environment.read(bool, "TF_METAL4", false) catch false;
+        const queue = if (use_m4) device.queue4() catch try device.queue() else try device.queue();
         p.commands = M.CommandSession.init(a, queue);
         p.storage = .{ .device = device, .queue = queue, .commands = &p.commands };
+        p.limit = device.maxWorkingSet();
+        p.warm = .{ .queue = queue };
         return p;
+    }
+    pub fn memorySource(p: *Self) Api.MemorySource {
+        return .{ .ctx = p, .read = readMemory };
+    }
+    fn readMemory(ctx: ?*anyopaque, reset_peak: bool) ?Api.Memory {
+        const p: *Self = @ptrCast(@alignCast(ctx.?));
+        return cache_fit.hostMemory(p.limit, reset_peak);
+    }
+    pub fn keepaliveTarget(p: *Self) Api.keepalive.Target {
+        return .{ .ctx = &p.warm, .tick = M.keepalive.Target.tick };
     }
     pub fn room(p: *Self, _: std.mem.Allocator, _: std.Io) !u64 {
         // Stay within the GPU recommendation, with the same fixed driver/staging reserve as other native engines.
