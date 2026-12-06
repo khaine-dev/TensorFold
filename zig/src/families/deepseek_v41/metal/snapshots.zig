@@ -118,8 +118,11 @@ pub const Store = struct {
         for (st.entries.items) |e| if (std.mem.eql(u32, e.ids, ids)) {
             e.tick = st.tick;
             if (e.logits != null or logits == null) return;
+            const extra: u64 = logits.?.len * 4;
+            if (e.size() + extra > st.cap) return;
+            while (st.held + extra > st.cap) if (!st.evictExcept(e)) return;
             e.logits = try st.a.dupe(f32, logits.?);
-            st.held += logits.?.len * 4;
+            st.held += extra;
             return;
         };
         var buf: [4 * 64]Run = undefined;
@@ -160,12 +163,54 @@ pub const Store = struct {
     }
 
     fn evict(st: *Store) void {
-        var old: usize = 0;
-        for (st.entries.items, 0..) |e, i| if (e.tick < st.entries.items[old].tick) {
-            old = i;
-        };
-        const e = st.entries.swapRemove(old);
+        _ = st.evictExcept(null);
+    }
+
+    fn evictExcept(st: *Store, keep: ?*const Entry) bool {
+        var old: ?usize = null;
+        for (st.entries.items, 0..) |e, i| {
+            if (keep != null and e == keep.?) continue;
+            if (old == null or e.tick < st.entries.items[old.?].tick) old = i;
+        }
+        const idx = old orelse return false;
+        const e = st.entries.swapRemove(idx);
         st.held -= e.size();
         e.free(st.a);
+        return true;
     }
 };
+
+test "attaching logits to an existing snapshot entry evicts older entries and never overflows cap" {
+    const a = std.testing.allocator;
+    var st: Store = .{ .a = a, .cap = 64 };
+    defer st.deinit();
+
+    const e1 = try a.create(Entry);
+    e1.* = .{ .ids = try a.dupe(u32, &.{ 1, 2 }), .bytes = try a.alloc(u8, 20), .taps = try a.alloc(u16, 2), .logits = null, .tick = 1 };
+    try st.entries.append(a, e1);
+    st.held += e1.size(); // 32 B
+
+    const e2 = try a.create(Entry);
+    e2.* = .{ .ids = try a.dupe(u32, &.{ 3, 4 }), .bytes = try a.alloc(u8, 20), .taps = try a.alloc(u16, 2), .logits = null, .tick = 2 };
+    try st.entries.append(a, e2);
+    st.held += e2.size(); // 64 B total
+
+    const logits = [_]f32{ 1.0, 2.0, 3.0, 4.0 }; // 16 B -> e2 becomes 48 B; e1 must be evicted
+    const dummy_slot: kv.Slot = undefined;
+    const dummy_cfg: Config = undefined;
+    try st.save(&dummy_cfg, &dummy_slot, &.{ 3, 4 }, &.{}, &logits);
+    try std.testing.expectEqual(@as(usize, 1), st.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 48), st.held);
+    try std.testing.expect(st.held <= st.cap);
+    try std.testing.expect(st.entries.items[0].logits != null);
+
+    // Oversized logits on a single entry are skipped cleanly without overflowing cap.
+    const e3 = try a.create(Entry);
+    e3.* = .{ .ids = try a.dupe(u32, &.{5}), .bytes = try a.alloc(u8, 4), .taps = try a.alloc(u16, 0), .logits = null, .tick = 3 };
+    try st.entries.append(a, e3);
+    st.held += e3.size(); // 56 B total
+    var huge: [20]f32 = @splat(0); // 80 B > cap (64 B)
+    try st.save(&dummy_cfg, &dummy_slot, &.{5}, &.{}, &huge);
+    try std.testing.expect(e3.logits == null);
+    try std.testing.expect(st.held <= st.cap);
+}
