@@ -43,6 +43,8 @@ pub const Options = struct {
     /// DSpark's pass when the checkpoint has one (false: serial windows through the same lanes)
     drafts: bool = true,
     cache_bytes: u64 = 0,
+    /// Configured or inferred memory ceiling for /v1/memory reporting (null: none recorded)
+    limit_bytes: ?u64 = null,
     prompt: prompt.Opts = .{},
     /// prompts a chunk at a time between the other streams' rounds (serve_lanes.stepsFromEnv); false: whole prompts
     steps: bool = false,
@@ -212,7 +214,7 @@ pub const Metal = struct {
     fn memory(ctx: ?*anyopaque, _: bool) ?api.Memory {
         const m = self(ctx.?);
         const used = m.parts.env.device.allocated();
-        return .{ .active = used, .cache = m.t.cache.held, .peak = used };
+        return .{ .active = used, .cache = m.t.cache.held, .peak = used, .limit = m.opt.limit_bytes };
     }
 
     fn healthy(ctx: *anyopaque) bool {

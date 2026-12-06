@@ -29,12 +29,21 @@ pub const default_block = 7;
 /// The files a boot reads beside the shards: the Engram token map (here or under TF_DSV41_ASSETS).
 pub const token_map = "engram-token-map.bin";
 
+/// Default Engram record cache per layer when TF_DSV41_ENGRAM_CACHE is unset and spare RAM is tight.
+pub const default_engram_cache: u32 = 4194304;
+/// Default prompt cache floor when --prompt-cache-gib is unset and spare RAM is tight.
+pub const default_prompt_cache: u64 = 4 << 30;
+/// Conservative host bytes per cached Engram record (264 B payload plus map and LRU overhead).
+const engram_bytes_per_record: u64 = 320;
+const gib: u64 = 1 << 30;
+
 pub const Options = struct {
     slots: u32 = 4,
     /// positions a slot holds (null: 262,144, at most the checkpoint's)
     context: ?u64 = null,
     drafts: bool = true,
-    cache_bytes: u64 = 4 << 30,
+    /// host prompt-cache budget in bytes (null: scaled from spare RAM above weights, floored at 4 GiB)
+    cache_bytes: ?u64 = null,
     /// a checkpoint of the release's format at other shapes (TF_DSV41_SMALL=1: the smoke test's tiny model)
     small: bool = false,
     /// TF_DSV41_ROUND_PROF: time each decode round and log a summary
@@ -123,14 +132,19 @@ pub const Boot = struct {
         errdefer b.tables.deinit();
         b.s = try scratch.Scratch.init(b.device, c, limit);
         errdefer b.s.deinit();
-        const lookup = try b.engram(io, dir, o);
+        const ram = mtl.ResidencySet.totalRam() orelse 0;
+        const working_set = b.device.maxWorkingSet();
+        const used_gpu = b.device.allocated();
+        const cache_bytes = o.cache_bytes orelse defaultPromptCache(ram, working_set, used_gpu);
+        const lookup = try b.engram(io, dir, o, ram, working_set, used_gpu, cache_bytes);
         errdefer b.closeEngram();
         const r = b.w.report();
         var seat_buf: [256]u8 = undefined;
         const seats = pool.seatWords(&seat_buf, o.slots, limit, ps, pool_bufs.bytesPerBlock(c));
         std.log.info("dsv41 metal: {d} layers, {d} shards ({d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ c.layers, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
-        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = o.cache_bytes, .steps = o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .pool = ps, .identity = try identity(a, io, dir, b.device, b.ds != null) });
+        const ceiling = safeCeiling(ram, working_set);
+        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .limit_bytes = if (ceiling > 0) ceiling else null, .steps = o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .pool = ps, .identity = try identity(a, io, dir, b.device, b.ds != null) });
     }
 
     /// The tower's kernels and weights, and each layer's image routing bias attached to the backbone's layers.
@@ -203,7 +217,7 @@ pub const Boot = struct {
     }
 
     /// The Engram hashes (the canonical token map) and the packed row shards; null without Engram layers.
-    fn engram(b: *Boot, io: std.Io, dir: []const u8, o: Options) !?forward.Lookup {
+    fn engram(b: *Boot, io: std.Io, dir: []const u8, o: Options, ram: u64, working_set: u64, used_gpu: u64, cache_bytes: u64) !?forward.Lookup {
         const c = &b.c;
         if (c.engram_layers.len == 0) return null;
         const assets = try environment.path("TF_DSV41_ASSETS", environment.Process.get(.{}, "TF_DSV41_ASSETS")) orelse dir;
@@ -232,7 +246,10 @@ pub const Boot = struct {
             return e;
         };
         std.log.info("dsv41 metal: Engram tables checked against the release ({d} sampled rows{s})", .{ ck.samples, if (full) " and every byte" else "" });
-        const cap = try environment.read(u32, "TF_DSV41_ENGRAM_CACHE", 4194304);
+        var max_rows: u64 = 0;
+        for (c.engram_rows) |n| max_rows = @max(max_rows, n);
+        const auto_cap = defaultEngramCache(ram, working_set, used_gpu, cache_bytes, b.eng.layer_ids.len, max_rows);
+        const cap = try environment.read(u32, "TF_DSV41_ENGRAM_CACHE", auto_cap);
         b.rows = try er.Rows.open(b.a, rows_dir, 0, 1, b.eng.layer_ids, cap);
         std.log.info("dsv41 metal: Engram rows from {s} ({d} records a layer cached)", .{ rows_dir, cap });
         return .{ .a = b.a, .host = &b.eng, .source = b.rows.?.source(), .stats = &b.rows.?.stats };
@@ -279,6 +296,34 @@ pub fn engramVerifyFull(raw: ?[]const u8) error{BadEngramVerify}!bool {
     return error.BadEngramVerify;
 }
 
+/// Safe memory ceiling for host-side caches: working set on large unified-memory Macs, else 70% of RAM.
+pub fn safeCeiling(ram: u64, working_set: u64) u64 {
+    if (ram == 0) return 0;
+    const share = ram / 100 * mtl.ResidencySet.share_percent;
+    if (working_set == 0) return share;
+    const large = ram >= 256 * gib;
+    const mac_floor = if (large) ram -| (48 * gib) else share;
+    return @min(working_set, @max(share, mac_floor));
+}
+
+/// Automatic prompt-cache budget: scales up to 64 GiB on 512 GiB unified memory, keeping 4 GiB floor elsewhere.
+pub fn defaultPromptCache(ram: u64, working_set: u64, used_gpu: u64) u64 {
+    const ceil = safeCeiling(ram, working_set);
+    const spare = ceil -| used_gpu -| (16 * gib);
+    return @max(default_prompt_cache, @min(64 * gib, spare / 4));
+}
+
+/// Automatic per-layer Engram record cache: uses half the spare RAM below safeCeiling, capped by table rows.
+pub fn defaultEngramCache(ram: u64, working_set: u64, used_gpu: u64, cache_bytes: u64, layers: usize, max_rows: u64) u32 {
+    if (layers == 0 or ram == 0) return default_engram_cache;
+    const ceil = safeCeiling(ram, working_set);
+    const spare = ceil -| used_gpu -| cache_bytes -| (16 * gib);
+    const per_layer = (spare / 2) / @as(u64, layers);
+    const computed = per_layer / engram_bytes_per_record;
+    const capped = if (max_rows > 0) @min(computed, max_rows) else computed;
+    return @intCast(@min(@as(u64, std.math.maxInt(u32)), @max(@as(u64, default_engram_cache), capped)));
+}
+
 test "TF_DSV41_ENGRAM_VERIFY accepts sample/full words and rejects invalid values" {
     try std.testing.expect(!try engramVerifyFull(null));
     try std.testing.expect(!try engramVerifyFull("  "));
@@ -287,4 +332,18 @@ test "TF_DSV41_ENGRAM_VERIFY accepts sample/full words and rejects invalid value
     try std.testing.expect(try engramVerifyFull(" FULL \n"));
     try std.testing.expectError(error.BadEngramVerify, engramVerifyFull("1"));
     try std.testing.expectError(error.BadEngramVerify, engramVerifyFull("yes"));
+}
+
+test "512 GiB M5 Ultra auto-sizes prompt and Engram caches well above the 256 GiB defaults" {
+    const ram512 = 512 * gib;
+    const ws512 = 453 * gib;
+    const used = 290 * gib;
+    const prompt_cap = defaultPromptCache(ram512, ws512, used);
+    try std.testing.expect(prompt_cap >= 32 * gib and prompt_cap <= 64 * gib);
+    const engram_cap = defaultEngramCache(ram512, ws512, used, prompt_cap, 2, 384_016_682);
+    try std.testing.expect(engram_cap > 80_000_000 and engram_cap <= 384_016_682);
+    // Small or unknown RAM keeps the existing conservative defaults.
+    try std.testing.expectEqual(default_prompt_cache, defaultPromptCache(0, 0, 0));
+    try std.testing.expectEqual(default_engram_cache, defaultEngramCache(0, 0, 0, 0, 2, 384_016_682));
+    try std.testing.expectEqual(default_engram_cache, defaultEngramCache(256 * gib, 222 * gib, 210 * gib, 4 * gib, 2, 384_016_682));
 }
